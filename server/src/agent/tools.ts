@@ -36,7 +36,6 @@ export type AgentAction = AddNodeAction | ExecuteSqlAction | RenderChartAction |
 // ---------------------------------------------------------------------------
 
 export function getToolDeclarations(): any[] {
-  // Nova Sonic expects inputSchema.json to be a JSON *string*, not an object.
   return [
     {
       toolSpec: {

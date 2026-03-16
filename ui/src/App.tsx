@@ -445,9 +445,9 @@ export default function App() {
               const sqlNorm = sqlPayload.sql.replace(/"[^"]+"/g, "").replace(/'[^']+'/g, "");
               const sqlStageType = /\bJOIN\b/i.test(sqlNorm) ? "join"
                 : /\bUNION\b/i.test(sqlNorm) ? "union"
-                : /\bWHERE\b/i.test(sqlNorm) ? "filter"
                 : /\bGROUP\s+BY\b/i.test(sqlNorm) ? "group"
                 : /\bORDER\s+BY\b/i.test(sqlNorm) ? "sort"
+                : /\bWHERE\b/i.test(sqlNorm) ? "filter"
                 : "select";
               pendingNode = gs?.nodes.find((n) =>
                 !n.tableName
@@ -467,9 +467,9 @@ export default function App() {
               const sqlNorm = sqlPayload.sql.replace(/"[^"]+"/g, "").replace(/'[^']+'/g, "");
               const stageType = /\bJOIN\b/i.test(sqlNorm) ? "join"
                 : /\bUNION\b/i.test(sqlNorm) ? "union"
-                : /\bWHERE\b/i.test(sqlNorm) ? "filter"
                 : /\bGROUP\s+BY\b/i.test(sqlNorm) ? "group"
                 : /\bORDER\s+BY\b/i.test(sqlNorm) ? "sort"
+                : /\bWHERE\b/i.test(sqlNorm) ? "filter"
                 : "select";
               const nodeId = flowRef.current?.addNode(
                 stageType,
@@ -499,6 +499,9 @@ export default function App() {
                 result: {
                   success: true,
                   tableName: resultTableName ?? sqlPayload.description ?? "query_result",
+                  note: resultTableName
+                    ? `Table "${resultTableName}" created. Use this EXACT name in subsequent queries.`
+                    : undefined,
                   rowCount: stageResult?.data.rows.length ?? 0,
                   columns: stageResult?.data.columns ?? [],
                   sampleRows: stageResult?.data.rows.slice(0, 3) ?? [],
@@ -593,6 +596,11 @@ export default function App() {
       });
     },
     onUserText: (payload) => {
+      // User spoke — re-enable audio + text for the next Nova response
+      if (suppressTextRef.current) {
+        suppressTextRef.current = false;
+        allowPlayback();
+      }
       const displayText = getDisplayableEnglishTranscript(payload.text);
       if (!displayText) return;
       setChatLog((prev) => {

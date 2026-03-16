@@ -55,12 +55,8 @@ Development log for Nova Data Wrangler — built with Amazon Nova 2 Sonic and No
 ## Phase 5: Execute Canvas Mode
 
 - "Execute Canvas" button in the canvas toolbar
-- `sendCanvasExecutionRequest` — builds a prompt containing:
-  - Loaded table names and schemas
-  - Incomplete stages (executionState "running", no tableName)
-  - Pre-computed planned actions with human-readable descriptions per stage type
-  - Full graph state JSON
-- Execution rules injected into prompt: one greeting, process in dependency order, narrate after each tool result, use exact column names, error recovery, final summary
+- `sendCanvasExecutionRequest` — builds prompt containing loaded table schemas and incomplete stages (executionState "running", no tableName)
+- **Sequential stage execution** — sends only the first stage to Nova with an explicit prompt; after each `tool_result` arrives, `sendToolResult` injects the actual table name created in the previous step and sends the next stage as a new text prompt. This prevents Nova from pre-planning all SQL with assumed table names before any queries run.
 - `sendCanvasCompletionPrompt` — server-side signal after all stages done; tells Nova to summarize
 - Auxiliary content guard (60s) — prevents schema/context messages from corrupting the execute session's tool-call turn
 - Dynamic placeholder in transcript: "Analyzing pipeline..." updates as stages complete
@@ -71,7 +67,7 @@ Development log for Nova Data Wrangler — built with Amazon Nova 2 Sonic and No
 - `useAudioPlayback` — decodes 16kHz PCM from Nova, queues seamless playback via AudioContext
 - `AudioVisualizer` — canvas frequency bar chart driven by AnalyserNode (Amazon orange gradient)
 - Pause/Resume: suspends/resumes AudioContext; buffered text flushes on resume; synchronous ref avoids React async delay race condition
-- Interrupt: closes AudioContext immediately, sets indefinite suppression; clears only on server-confirmed `interrupted` event
+- Interrupt: closes AudioContext immediately, sets indefinite suppression; clears on the next `user_text` event (user speech detected), which reliably fires after interrupting unlike the server-side `interrupted` event
 - Suppress text on interrupt: `suppressTextRef` mirrors audio suppression for transcript
 - Connect/Disconnect: manual mode (button) or auto-connect on page load
 - Mute/Unmute toggle for mic
@@ -93,3 +89,16 @@ Development log for Nova Data Wrangler — built with Amazon Nova 2 Sonic and No
 - Graceful shutdown on SIGINT/SIGTERM with 2s force-exit timeout
 - Sample data: customers + orders CSV datasets for demo mode
 - Sample flow: pre-built pipeline with 2 LOAD nodes + 1 JOIN stage
+- Default layout: left-right (sidebar left, canvas right, data table below canvas)
+
+## Phase 8: Bug Fixes and Robustness
+
+- **Sequential canvas execution** — replaced single-prompt parallel approach with sequential stage dispatch (see Phase 5). Eliminates "table not found" errors caused by Nova pre-planning SQL with assumed names before any queries had run.
+- **Tool result table name injection** — `sendToolResult` extracts the actual `tableName` from each result and prepends it as a hint to the next stage prompt: `Previous step created table "X". Use this exact name as the source.`
+- **SQL stage type classification** — fixed regex ordering in canvas node matching and new-node creation (App.tsx): `GROUP BY` is now checked before `WHERE`, so aggregate queries that include a WHERE clause are correctly classified as "group" instead of "filter".
+- **Branching support** — removed deepest-descendant traversal from `connectNode` in FlowPane; new nodes connect directly to the specified source, enabling pipeline branches from any existing stage.
+- **DuckDB date dialect** — added explicit rule to system prompt: use `CURRENT_DATE - INTERVAL 'N days'` only; ban `DATE(col, modifier)`, `date_add()`, and `DATEADD()` which are wrong dialects.
+- **Agent verbosity** — system prompt updated to keep spoken responses brief, avoid reading out row values, and vary phrasing (not always starting with "Done").
+- **UI button awareness** — system prompt lists all clickable buttons (Upload CSV, Connect/Disconnect, Mute/Unmute, Interrupt, Pause/Resume, Export, + Add Stage, Execute Canvas) so Nova can reference them naturally in conversation.
+- **HTTP/2 reconnect robustness** — added retry logic (3 attempts with fresh client) for HTTP/2 stream errors on connect; `client.destroy()` called on disconnect and when response stream ends naturally.
+- **Session cleanup on re-init** — WebSocket `init` handler disconnects any existing Nova session with a 300ms drain delay before creating a new one.

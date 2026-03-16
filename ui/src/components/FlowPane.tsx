@@ -747,25 +747,7 @@ function FlowPaneInner(
             return d.tableName === tn;
           });
           if (found) {
-            // If this source node already has downstream children, follow the
-            // chain to the deepest descendant. This ensures a filter on "orders"
-            // connects to the latest transformation (e.g. JOIN result) rather
-            // than the raw LOAD node.
-            const visited = new Set<string>([nodeId]);
-            let deepest = found;
-            while (true) {
-              const childEdges = currentEdges.filter(
-                (e) => e.source === deepest.id && !visited.has(e.target),
-              );
-              if (childEdges.length === 0) break;
-              const lastChild = currentNodes.find(
-                (n) => n.id === childEdges[childEdges.length - 1].target,
-              );
-              if (!lastChild) break;
-              visited.add(lastChild.id);
-              deepest = lastChild;
-            }
-            sourceNodes.push(deepest);
+            sourceNodes.push(found);
           }
         }
       }

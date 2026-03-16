@@ -3,11 +3,13 @@ import {
   InvokeModelWithBidirectionalStreamCommand,
   type InvokeModelWithBidirectionalStreamInput,
 } from "@aws-sdk/client-bedrock-runtime";
+import { NodeHttp2Handler } from "@smithy/node-http-handler";
 import type { WebSocket } from "@fastify/websocket";
 import type { WsMessage } from "../ws.js";
 import { getToolDeclarations, handleToolCall } from "./tools.js";
 
-const NOVA_MODEL = "amazon.nova-sonic-v1:0";
+const DEFAULT_NOVA_MODEL = "amazon.nova-2-sonic-v1:0";
+const NOVA_MODEL = process.env.AWS_BEDROCK_MODEL_ID || process.env.NOVA_MODEL_ID || DEFAULT_NOVA_MODEL;
 const VOICE_ID = "matthew";
 
 const SYSTEM_INSTRUCTION = `You are a voice-driven data wrangling assistant. Respond in English. Be concise and conversational.
@@ -19,10 +21,21 @@ Key rules:
 - executeDataTransform with CREATE TABLE auto-creates pipeline nodes. Do NOT also call addReactFlowNode.
 - For JOINs: find matching columns in schemas, use CREATE OR REPLACE TABLE result AS SELECT ... FROM t1 JOIN t2 ON key.
 - Use descriptive snake_case table names (e.g. customer_orders_join). Never reuse source table names.
-- On SQL errors with "column not found", use the suggested candidate columns and retry.
+- DuckDB date arithmetic: ONLY use "CURRENT_DATE - INTERVAL 'N days'" or "col + INTERVAL 'N days'". NEVER use DATE(col,mod), date_add(unit,n,date), or DATEADD() — those are wrong dialects and will fail.
+- On SQL errors with "column not found" or "wrong arguments", fix the SQL and retry.
 - For undo: use removeTransform. Confirm verbally first.
 - Files are uploaded via the sidebar. Never create load nodes yourself.
-- Keep spoken responses brief — the user sees UI updates in real time.`;
+- Keep spoken responses brief — the user sees UI updates in real time. Never read out row values or enumerate results; give a short natural summary (e.g. "Got 42 rows", "Looks like 150 matches", "The join came back with 200 records"). Vary your phrasing — don't always start with "Done".
+
+UI buttons the user can click (mention these when relevant):
+- Upload CSV: drag-and-drop or click the upload area in the left panel
+- Connect / Disconnect: connect or end the Nova session
+- Mute / Unmute: toggle microphone
+- Interrupt: cut off Nova mid-speech, then speak
+- Pause / Resume: pause Nova's audio without interrupting
+- Export: saves the chat log as a Markdown file (use this for save/export requests)
+- + Add Stage: adds a pipeline stage node to the canvas (bottom of the flow panel)
+- Execute Canvas: runs all pending pipeline stages (bottom of the flow panel)`;
 
 // ---------------------------------------------------------------------------
 // Async event queue — bridges imperative send*() calls with the async
@@ -101,6 +114,9 @@ export class NovaSonicSession {
   // Canvas execution state
   private auxiliaryClientContentGuardUntil = 0;
   private executePlannedActions: string[] = [];
+  private canvasStageQueue: string[] = [];
+  private canvasSchemaLines = "";
+  private canvasInProgress = false;
 
   // Track whether each content block started before or after audio was received.
   // Pre-audio TEXT blocks = thinking; post-audio TEXT blocks = speech transcription.
@@ -136,6 +152,12 @@ export class NovaSonicSession {
         accessKeyId: this.awsCreds.accessKeyId,
         secretAccessKey: this.awsCreds.secretAccessKey,
       },
+      requestHandler: new NodeHttp2Handler({
+        requestTimeout: 300000,
+        sessionTimeout: 300000,
+        disableConcurrentStreams: false,
+        maxConcurrentStreams: 20,
+      }),
     });
   }
 
@@ -196,7 +218,10 @@ export class NovaSonicSession {
         if (err?.$metadata) {
           console.error("Error metadata:", JSON.stringify(err.$metadata, null, 2));
         }
-        const detail = err?.message ?? (typeof err === "string" ? err : JSON.stringify(err));
+        const rawDetail = err?.message ?? (typeof err === "string" ? err : JSON.stringify(err));
+        const detail = isHttp2Error
+          ? `Failed to connect to Bedrock bidirectional streaming for model ${NOVA_MODEL} in region ${this.awsCreds.region}. This usually means the model ID or region is unsupported for your account, or the HTTP/2 connection was interrupted before the stream was established. Original error: ${rawDetail}`
+          : rawDetail;
         this.sendToClient({ type: "status", payload: { nova: "error", detail } });
         return;
       }
@@ -255,6 +280,19 @@ export class NovaSonicSession {
         },
       },
     });
+
+    // During canvas execution, after each successful tool result, prompt the next stage
+    if (this.canvasInProgress && this.canvasStageQueue.length > 0 && result.success) {
+      const tableName = typeof result.tableName === "string" ? result.tableName : null;
+      const nextAction = this.canvasStageQueue.shift()!;
+      const tableHint = tableName
+        ? `Previous step created table "${tableName}". Use this exact name as the source.`
+        : "";
+      const prompt = `[NEXT STAGE] ${tableHint} Now: ${nextAction}. Call executeDataTransform with the SQL.`;
+      console.log("Sending next canvas stage prompt:", prompt);
+      // Small delay to let Nova process the tool result first
+      setTimeout(() => this.sendTextContent(prompt), 100);
+    }
   }
 
   sendSchemaContext(schemas: Record<string, string[]>): void {
@@ -345,17 +383,26 @@ export class NovaSonicSession {
       ? "All pipeline stages are already complete — tell the user that."
       : `You are about to complete ${incompleteStageTypes.length} stage${incompleteStageTypes.length > 1 ? "s" : ""}: ${incompleteStageTypes.join(", ")}. In your greeting say something like "I'm going to complete the ${incompleteStageTypes.join(" and ")} stage${incompleteStageTypes.length > 1 ? "s" : ""} now."`;
 
+    // Queue stages for sequential execution — send only the first stage now,
+    // subsequent stages are sent after each tool result in sendToolResult().
+    this.canvasSchemaLines = schemaLines;
+    this.canvasStageQueue = plannedActions.slice(1); // remaining stages
+    this.canvasInProgress = plannedActions.length > 0;
+
+    const firstAction = plannedActions[0] ?? "nothing to execute";
+    const totalStages = plannedActions.length;
     const prompt = `[EXECUTE CANVAS]${schemaLines}
 ${pipelineSummary}
-${plannedActionsText}
+You have ${totalStages} stage${totalStages > 1 ? "s" : ""} to complete. I'll tell you each one.
+First: ${firstAction}. Call executeDataTransform with the SQL. Use exact column names from the loaded tables above.`;
 
-Execute the incomplete stages now. For each: briefly say what you're doing, call executeDataTransform with SQL, narrate the result. Use stageConfig.resultName as table name or generate a descriptive snake_case name. Infer missing config from schemas. Use exact column names from schemas. When done, say "All done" with a brief summary.`;
-
-    console.log("Sending canvas execution request to Nova (prompt length: %d)", prompt.length);
+    console.log("Sending canvas execution request to Nova (prompt length: %d, stages: %d)", prompt.length, totalStages);
     this.sendTextContent(prompt);
   }
 
   sendCanvasCompletionPrompt(): void {
+    this.canvasInProgress = false;
+    this.canvasStageQueue = [];
     const work = this.executePlannedActions.length > 0
       ? this.executePlannedActions.join("; ")
       : "the requested stages";
@@ -399,6 +446,8 @@ Execute the incomplete stages now. For each: briefly say what you're doing, call
     // Clear guard state
     this.auxiliaryClientContentGuardUntil = 0;
     this.executePlannedActions = [];
+    this.canvasInProgress = false;
+    this.canvasStageQueue = [];
 
     // Close audio content if open
     if (this.audioContentName) {
